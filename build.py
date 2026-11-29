@@ -38,7 +38,7 @@ def main() -> None:
 
     print(" ".join(cmd))
     subprocess.run(cmd, check=True)
-    print("Готово:", ROOT / "dist")
+    print("Build complete:", ROOT / "dist")
 
 
 if __name__ == "__main__":

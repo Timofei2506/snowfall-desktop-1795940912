@@ -729,6 +729,7 @@ class Controller:
         self.tray.setIcon(app_icon())
         self.tray.setToolTip(f"{APP_NAME} — снег на рабочем столе")
         menu = QMenu()
+        self.menu = menu  # QSystemTrayIcon does not own the menu
         act_settings = menu.addAction("Настройки…")
         act_pause = menu.addAction("Пауза")
         act_pause.setCheckable(True)
