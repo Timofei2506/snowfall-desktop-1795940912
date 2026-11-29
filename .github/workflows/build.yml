@@ -25,11 +25,15 @@ jobs:
       - name: Install dependencies
         run: python -m pip install -r requirements.txt pyinstaller
       - name: Check source
-        run: python -m py_compile snowfall.py build.py
+        run: python -m py_compile snowfall.py snow_windows.py build.py
       - name: Offscreen smoke test
-        run: python -m tests.smoke
+        run: |
+          python -m tests.smoke
+          python -m tests.physics
       - name: Build
         run: python build.py
+      - name: Test packaged application
+        run: python -m tests.packaged
       - name: Package macOS
         if: runner.os == 'macOS'
         run: ditto -c -k --sequesterRsrc --keepParent dist/Snowfall.app dist/Snowfall-macOS.zip

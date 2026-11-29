@@ -5,8 +5,8 @@ Snowfall — снег на рабочем столе для Windows и macOS.
 
 Прозрачный слой поверх всех окон:
   • реалистичные процедурные снежинки (6 лучей с веточками) и мягкие хлопья;
-  • физика: скорость зависит от размера, покачивание, вращение, ветер с порывами;
-  • снег накапливается внизу экрана и тает;
+  • физика: скорость зависит от размера, покачивание, ветер и реакция на курсор;
+  • снег накапливается внизу экрана и на видимых верхних краях окон;
   • удобные настройки с применением на лету, иконка в трее, автозапуск системы.
 
 Бесплатно и с открытым исходным кодом (MIT).
@@ -14,6 +14,7 @@ Snowfall — снег на рабочем столе для Windows и macOS.
 
 import json
 import math
+import os
 import plistlib
 import random
 import sys
@@ -21,7 +22,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import (QPointF, QSharedMemory, QStandardPaths, Qt, QTimer)
-from PySide6.QtGui import (QBrush, QColor, QGuiApplication, QIcon, QImage,
+from PySide6.QtGui import (QBrush, QColor, QCursor, QGuiApplication, QIcon, QImage,
                            QLinearGradient, QPainter, QPainterPath, QPen,
                            QPixmap, QRadialGradient)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
@@ -30,23 +31,28 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                                QPushButton, QScrollArea, QSlider, QSpinBox,
                                QSystemTrayIcon, QVBoxLayout, QWidget)
 
+from snow_windows import list_windows, visible_shelves
+
 APP_NAME = "Snowfall"
 APP_ID = "com.snowfall.desktop"
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 
 DEFAULT_CONFIG = {
-    "flake_count": 600,      # количество снежинок
+    "flake_count": 350,      # количество снежинок
     "size_min": 2.0,         # минимальный радиус снежинки, px
     "size_max": 7.0,         # максимальный радиус снежинки, px
     "speed": 1.0,            # скорость падения, множитель
     "wind": 20.0,            # ветер, -100..100
     "gusts": 40.0,           # порывы ветра, 0..100
     "opacity": 0.9,          # непрозрачность, 0..1
-    "glow": 30.0,            # свечение, 0..100
+    "glow": 10.0,            # свечение, 0..100
     "style": "mixed",        # mixed | realistic | round
+    "window_snow": True,     # снег на верхних краях окон
+    "cursor_effect": True,   # курсор отталкивает снег без нажатий
+    "cursor_radius": 85,
     "accumulation": True,    # накапливать снег внизу экрана
     "melt": 0.15,            # скорость таяния, 0..1
-    "fps": 60,               # лимит FPS
+    "fps": 30,               # лимит FPS
     "click_through": True,   # клики проходят сквозь снег
     "always_on_top": True,   # поверх всех окон
     "all_screens": True,     # на всех мониторах
@@ -74,6 +80,9 @@ def load_config() -> dict:
             data = json.loads(p.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 cfg.update({k: v for k, v in data.items() if k in DEFAULT_CONFIG})
+                # Migrate only the untouched 1.0 performance defaults, preserving custom settings.
+                if "window_snow" not in data and data.get("flake_count") == 600 and data.get("fps") == 60 and data.get("glow") == 30.0:
+                    cfg.update(flake_count=350, fps=30, glow=10.0)
     except Exception:
         pass
     return cfg
@@ -199,7 +208,7 @@ class SpriteCache:
 
 class Flake:
     __slots__ = ("x", "y", "size", "style", "variant", "phase", "sway_amp",
-                 "sway_freq", "rot", "rot_speed", "alpha", "speed_k")
+                 "sway_freq", "rot", "rot_speed", "alpha", "speed_k", "push_x", "push_y")
 
     def __init__(self, w: int, h: int, cfg: dict, rng, random_start: bool = True):
         self.reset(w, h, cfg, rng, random_start)
@@ -219,6 +228,7 @@ class Flake:
         self.phase = rng.uniform(0, math.tau)
         self.sway_amp = rng.uniform(0.25, 1.0)
         self.sway_freq = rng.uniform(0.9, 2.6)
+        self.push_x = self.push_y = 0.0
         self.rot = rng.uniform(0, 360)
         self.rot_speed = rng.uniform(-70, 70) / (0.6 + self.size * 0.12)
         # глубина: мелкие — дальше (прозрачнее и медленнее)
@@ -246,6 +256,9 @@ class SnowOverlay(QWidget):
         self.setWindowFlag(Qt.WindowStaysOnTopHint, bool(cfg["always_on_top"]))
         self.setGeometry(screen.geometry())
         self.flakes = []
+        self.shelves = []
+        self._shelf_depth = {}
+        self._last_windows = 0.0
         self.depth = []
         self._reset_depth()
         self._sync_flakes()
@@ -279,6 +292,22 @@ class SnowOverlay(QWidget):
         i = int(x // self.STEP)
         return self.depth[i] if 0 <= i < len(self.depth) else 0.0
 
+    def _refresh_windows(self):
+        if not self.cfg["window_snow"] or not self.cfg["accumulation"]:
+            self.shelves = []
+            self._shelf_depth.clear()
+            return
+        geo = self.geometry()
+        try:
+            windows = list_windows()
+            self.shelves = visible_shelves(windows, (geo.x(), geo.y(), geo.width(), geo.height()))
+        except Exception:
+            self.shelves = []
+        ids = {s[0] for s in self.shelves}
+        self._shelf_depth = {k: v for k, v in self._shelf_depth.items() if k in ids}
+        for ident, _, _ in self.shelves:
+            self._shelf_depth.setdefault(ident, 0.0)
+
     # -- обновление --------------------------------------------------------
     def _tick(self):
         now = time.perf_counter()
@@ -287,6 +316,9 @@ class SnowOverlay(QWidget):
         if self.cfg["paused"]:
             return
         self.t += dt
+        if now - self._last_windows >= 0.5:
+            self._last_windows = now
+            self._refresh_windows()
         self._update(dt)
         self.update()
 
@@ -308,11 +340,45 @@ class SnowOverlay(QWidget):
             for f in self.flakes:
                 f.reset(w, h, cfg, self.rng)
 
+        cursor = self.mapFromGlobal(QCursor.pos()) if cfg["cursor_effect"] else None
+        cx = cursor.x() if cursor is not None else -10000
+        cy = cursor.y() if cursor is not None else -10000
+        radius = cfg["cursor_radius"]
+        radius2 = radius * radius
+        shelves = self.shelves if accum and cfg["window_snow"] else []
+        if shelves:
+            growth = 1.0 * (len(self.flakes) / 350.0) * speed * dt
+            melt = cfg["melt"] * 0.6 * dt
+            for ident, _, _ in shelves:
+                self._shelf_depth[ident] = min(18.0, max(0.0, self._shelf_depth.get(ident, 0.0) + growth - melt))
+
         for f in self.flakes:
+            dx, dy = f.x - cx, f.y - cy
+            distance2 = dx * dx + dy * dy
+            if 0.01 < distance2 < radius2:
+                distance = math.sqrt(distance2)
+                force = (1 - distance / radius) * 340 * dt
+                f.push_x += dx / distance * force
+                f.push_y += dy / distance * force
+            damping = max(0.0, 1.0 - 2.2 * dt)
+            f.push_x *= damping
+            f.push_y *= damping
+            previous_y = f.y
             vy = (16.0 + f.size * 9.0) * f.speed_k * speed
-            f.y += vy * dt
-            f.x += (wind + math.sin(self.t * f.sway_freq + f.phase) * f.sway_amp * 42.0) * dt
-            f.rot = (f.rot + f.rot_speed * dt) % 360.0
+            f.y += (vy + f.push_y) * dt
+            f.x += (wind + math.sin(self.t * f.sway_freq + f.phase) * f.sway_amp * 42.0 + f.push_x) * dt
+            landed = False
+            if f.y >= previous_y:
+                for ident, top, spans in shelves:
+                    height = self._shelf_depth.get(ident, 0.0)
+                    edge = top - height
+                    if previous_y <= edge <= f.y and any(a <= f.x <= b for a, b in spans):
+                        self._shelf_depth[ident] = min(18.0, height + 0.015 * f.size)
+                        f.reset(w, h, cfg, self.rng)
+                        landed = True
+                        break
+            if landed:
+                continue
             ground = h - (self._depth_at(f.x) if accum else 0.0)
             if f.y >= ground - f.size * 0.25:
                 if accum:
@@ -366,10 +432,32 @@ class SnowOverlay(QWidget):
             p.setPen(QPen(QColor(170, 195, 225, 120), 1.5))
             p.drawPath(edge)
 
-        # снежинки: дальние (мелкие) рисуются первыми
+        # Снег на видимых верхних границах окон; положение отслеживается системой.
+        if cfg["accumulation"] and cfg["window_snow"]:
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(235, 245, 255, 225))
+            for ident, top, spans in self.shelves:
+                depth = self._shelf_depth.get(ident, 0.0)
+                if depth < 0.3:
+                    continue
+                for a, b in spans:
+                    path = QPainterPath()
+                    path.moveTo(a, top)
+                    path.lineTo(a, top - depth * 0.5)
+                    x = a
+                    while x < b:
+                        ripple = 0.83 + 0.10 * math.sin(x * 0.045) + 0.07 * math.sin(x * 0.09 + 1)
+                        path.lineTo(x, top - depth * ripple)
+                        x += 12
+                    path.lineTo(b, top - depth * 0.5)
+                    path.lineTo(b, top)
+                    path.closeSubpath()
+                    p.drawPath(path)
+
+        # Снежинки используют предрендеренные спрайты без тяжёлого вращения на каждый кадр.
         op = cfg["opacity"]
         glow = cfg["glow"] / 100.0
-        for f in sorted(self.flakes, key=lambda fl: fl.size):
+        for f in self.flakes:
             sprites = self.sprites.get(f.style, f.size)
             spr = sprites[f.variant % len(sprites)]
             a = max(0.0, min(1.0, f.alpha * op))
@@ -378,11 +466,7 @@ class SnowOverlay(QWidget):
                 p.setOpacity(a * glow * 0.8)
                 p.drawPixmap(int(f.x - gs.width() / 2), int(f.y - gs.height() / 2), gs)
             p.setOpacity(a)
-            p.save()
-            p.translate(f.x, f.y)
-            p.rotate(f.rot)
-            p.drawPixmap(-spr.width() // 2, -spr.height() // 2, spr)
-            p.restore()
+            p.drawPixmap(int(f.x - spr.width() / 2), int(f.y - spr.height() / 2), spr)
         p.setOpacity(1.0)
         p.end()
 
@@ -423,6 +507,7 @@ class SettingsWindow(QDialog):
         self._add_range(form, "glow", "Свечение", 0, 100, 5, 0, " %")
         self._add_range(form, "melt", "Скорость таяния снега", 0, 100, 5, 0, " %", cfg_scale=100.0)
         self._add_range(form, "fps", "Лимит FPS", 24, 120, 1, 0)
+        self._add_range(form, "cursor_radius", "Радиус действия курсора", 20, 250, 5, 0, " px")
 
         # стиль снежинок
         style_combo = QComboBox()
@@ -468,7 +553,9 @@ class SettingsWindow(QDialog):
                 lambda ch=ch, key=key: ch.setChecked(bool(self.cfg[key])))
             return ch
 
-        add_check("accumulation", "Накапливать снег внизу экрана")
+        add_check("accumulation", "Накапливать снег")
+        add_check("window_snow", "Снег на верхних краях окон")
+        add_check("cursor_effect", "Курсор раздвигает снег без нажатий")
         add_check("click_through", "Снег не мешает кликам (сквозь окна)",
                   lambda ch: self.cb["on_window_flags"]())
         add_check("always_on_top", "Поверх всех окон",
@@ -486,6 +573,10 @@ class SettingsWindow(QDialog):
         btn_reset = QPushButton("Сбросить настройки")
         btn_reset.clicked.connect(self._reset)
         btns.addButton(btn_reset, QDialogButtonBox.ActionRole)
+        btn_economy = QPushButton("Меньше лагов")
+        btn_economy.setToolTip("350 снежинок, 30 FPS, без свечения")
+        btn_economy.clicked.connect(self._economy)
+        btns.addButton(btn_economy, QDialogButtonBox.ActionRole)
         btns.rejected.connect(self.close)
         outer.addWidget(btns)
 
@@ -565,6 +656,12 @@ class SettingsWindow(QDialog):
             spin.blockSignals(False)
 
         self._refreshers.append(refresh)
+
+    def _economy(self):
+        self.cfg.update({"flake_count": 350, "fps": 30, "glow": 0})
+        for refresh in self._refreshers:
+            refresh()
+        self.cb["on_change"]()
 
     def _reset(self):
         if self.cfg["autostart"]:
@@ -688,7 +785,8 @@ class Controller:
             self.cfg["size_max"] = self.cfg["size_min"]
         save_config(self.cfg)
         for o in self.overlays:
-            o._restart_timer()
+            if not self.hidden:
+                o._restart_timer()
 
     def on_window_flags(self):
         for o in self.overlays:
@@ -778,6 +876,26 @@ def main() -> int:
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("Snowfall")
     app.setQuitOnLastWindowClosed(False)
+
+    if "--self-test" in sys.argv:
+        # Run after packaging as well as from source, without modifying user settings.
+        QStandardPaths.setTestModeEnabled(True)
+        current = os.environ.pop("QT_QPA_PLATFORM", None)
+        try:
+            assert isinstance(list_windows(), list)  # also checks bundled native imports
+        finally:
+            if current is not None:
+                os.environ["QT_QPA_PLATFORM"] = current
+        ctrl = Controller()
+        ctrl.start()
+        app.processEvents()
+        assert ctrl.overlays and ctrl.settings and ctrl.menu
+        for overlay in ctrl.overlays:
+            overlay._update(1 / 30)
+            assert not overlay.grab().isNull()
+            overlay.close()
+        ctrl.tray.hide()
+        return 0
 
     # один экземпляр приложения
     shared = QSharedMemory("SnowfallSingleInstance")
