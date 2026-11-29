@@ -24,7 +24,7 @@ from pathlib import Path
 from PySide6.QtCore import (QPointF, QSharedMemory, QStandardPaths, Qt, QTimer)
 from PySide6.QtGui import (QBrush, QColor, QCursor, QGuiApplication, QIcon, QImage,
                            QLinearGradient, QPainter, QPainterPath, QPen,
-                           QPixmap, QRadialGradient)
+                           QPixmap, QPolygonF, QRadialGradient)
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                                QDialogButtonBox, QDoubleSpinBox, QFormLayout,
                                QHBoxLayout, QLabel, QMenu, QMessageBox,
@@ -32,10 +32,11 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog,
                                QSystemTrayIcon, QVBoxLayout, QWidget)
 
 from snow_windows import list_windows, visible_shelves
+from snowman import SnowmanGame
 
 APP_NAME = "Snowfall"
 APP_ID = "com.snowfall.desktop"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 
 DEFAULT_CONFIG = {
     "flake_count": 350,      # количество снежинок
@@ -47,6 +48,7 @@ DEFAULT_CONFIG = {
     "opacity": 0.9,          # непрозрачность, 0..1
     "glow": 10.0,            # свечение, 0..100
     "style": "mixed",        # mixed | realistic | round
+    "snowman_game": True,   # лепить снеговика курсором без кликов
     "window_snow": True,     # снег на верхних краях окон
     "cursor_effect": True,   # курсор отталкивает снег без нажатий
     "cursor_radius": 85,
@@ -257,6 +259,7 @@ class SnowOverlay(QWidget):
         self.setGeometry(screen.geometry())
         self.flakes = []
         self.shelves = []
+        self.snowman = SnowmanGame()
         self._shelf_depth = {}
         self._last_windows = 0.0
         self.depth = []
@@ -340,9 +343,11 @@ class SnowOverlay(QWidget):
             for f in self.flakes:
                 f.reset(w, h, cfg, self.rng)
 
-        cursor = self.mapFromGlobal(QCursor.pos()) if cfg["cursor_effect"] else None
-        cx = cursor.x() if cursor is not None else -10000
-        cy = cursor.y() if cursor is not None else -10000
+        cursor = self.mapFromGlobal(QCursor.pos()) if (cfg["cursor_effect"] or cfg["snowman_game"]) else None
+        if cfg["snowman_game"] and cursor is not None:
+            self.snowman.update(cursor.x(), cursor.y(), w, h, dt)
+        cx = cursor.x() if cursor is not None and cfg["cursor_effect"] else -10000
+        cy = cursor.y() if cursor is not None and cfg["cursor_effect"] else -10000
         radius = cfg["cursor_radius"]
         radius2 = radius * radius
         shelves = self.shelves if accum and cfg["window_snow"] else []
@@ -468,7 +473,49 @@ class SnowOverlay(QWidget):
             p.setOpacity(a)
             p.drawPixmap(int(f.x - spr.width() / 2), int(f.y - spr.height() / 2), spr)
         p.setOpacity(1.0)
+        if cfg["snowman_game"]:
+            self._paint_snowman(p)
         p.end()
+
+    def _paint_snowman(self, p):
+        game = self.snowman
+        if not game.parts and not game.ball_radius:
+            return
+        anchor = game.anchor_x if game.anchor_x is not None else game.ball_x
+        ground = self.height() - (self._depth_at(anchor) if self.cfg["accumulation"] else 0.0)
+        centers = game.centers(ground)
+
+        def snowball(x, y, r):
+            grad = QRadialGradient(x-r*0.30, y-r*0.38, r*1.8)
+            grad.setColorAt(0, QColor(255, 255, 255, 255))
+            grad.setColorAt(0.7, QColor(226, 239, 250, 255))
+            grad.setColorAt(1, QColor(159, 191, 217, 255))
+            p.setBrush(QBrush(grad))
+            p.setPen(QPen(QColor(158, 187, 211, 220), 1.0))
+            p.drawEllipse(QPointF(x, y), r, r)
+
+        for x, y, r in centers:
+            snowball(x, y, r)
+        ball = game.ball_center(ground)
+        if ball:
+            snowball(*ball)
+        # Simple decorative details only appear once the relevant ball is placed.
+        if len(centers) >= 2:
+            x, y, r = centers[1]
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(40, 54, 66))
+            for dy in (-r*0.18, r*0.18, r*0.52):
+                p.drawEllipse(QPointF(x, y+dy), 2.0, 2.0)
+        if len(centers) >= 3:
+            x, y, r = centers[2]
+            p.setBrush(QColor(35, 49, 59))
+            p.setPen(Qt.NoPen)
+            p.drawEllipse(QPointF(x-r*0.30, y-r*0.20), 1.8, 1.8)
+            p.drawEllipse(QPointF(x+r*0.30, y-r*0.20), 1.8, 1.8)
+            p.setBrush(QColor(238, 136, 47))
+            p.drawPolygon(QPolygonF([QPointF(x, y), QPointF(x+12, y+2), QPointF(x, y+4)]))
+            p.setPen(QPen(QColor(157, 54, 67), 4, Qt.SolidLine, Qt.RoundCap))
+            p.drawLine(QPointF(x-r*0.8, y+r*0.78), QPointF(x+r*0.8, y+r*0.78))
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -556,6 +603,15 @@ class SettingsWindow(QDialog):
         add_check("accumulation", "Накапливать снег")
         add_check("window_snow", "Снег на верхних краях окон")
         add_check("cursor_effect", "Курсор раздвигает снег без нажатий")
+        add_check("snowman_game", "Лепить снеговика курсором без кликов")
+        snowman_help = QLabel("У нижнего края двигайте курсор влево-вправо, пока шарик не вырастет. "
+                               "Остановитесь на секунду, чтобы поставить его. "
+                               "Второй и третий шарик остановите рядом с первым — они сложатся в снеговика.")
+        snowman_help.setWordWrap(True)
+        form.addRow("Как лепить", snowman_help)
+        new_snowman = QPushButton("Начать нового снеговика")
+        new_snowman.clicked.connect(lambda: self.cb["on_new_snowman"]())
+        form.addRow("", new_snowman)
         add_check("click_through", "Снег не мешает кликам (сквозь окна)",
                   lambda ch: self.cb["on_window_flags"]())
         add_check("always_on_top", "Поверх всех окон",
@@ -808,6 +864,11 @@ class Controller:
             QMessageBox.warning(checkbox, APP_NAME,
                                 "Не удалось настроить автозапуск на этой системе.")
 
+    def new_snowman(self):
+        for overlay in self.overlays:
+            overlay.snowman.reset()
+            overlay.update()
+
     # -- окно настроек -----------------------------------------------------
     def open_settings(self):
         if self.settings is None:
@@ -816,6 +877,7 @@ class Controller:
                 "on_window_flags": self.on_window_flags,
                 "on_screens": self.rebuild_overlays,
                 "on_autostart": self.on_autostart,
+                "on_new_snowman": self.new_snowman,
             })
         self.settings.show()
         self.settings.raise_()
@@ -892,6 +954,9 @@ def main() -> int:
         assert ctrl.overlays and ctrl.settings and ctrl.menu
         for overlay in ctrl.overlays:
             overlay._update(1 / 30)
+            overlay.cfg["snowman_game"] = True
+            overlay.snowman.parts = list(SnowmanGame.TARGETS)
+            overlay.snowman.anchor_x = overlay.width() / 2
             assert not overlay.grab().isNull()
             overlay.close()
         ctrl.tray.hide()
